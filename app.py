@@ -2,25 +2,23 @@
 Streamlit dashboard for the Real-Time Driver Drowsiness Prediction system.
 
 Run with:
-    streamlit run app.py
+    streamlit run app.py --server.fileWatcherType none
 
 Architecture note: this app deliberately avoids `streamlit-webrtc` (which
 pulls in `aiortc`/`av` - native dependencies that are frequently painful to
-build on Windows). Instead it uses a plain `cv2.VideoCapture` read loop: each
-Streamlit script rerun processes exactly one webcam frame and then calls
-`st.rerun()` to loop back to the top, which both refreshes the UI and lets
-Streamlit register sidebar interactions (e.g. clicking "Stop"). This is
-simple, dependency-free, and entirely sufficient for a single local user
-monitoring their own webcam.
+build on Windows). Instead it uses a plain `cv2.VideoCapture` read loop
+inside a `@st.fragment` with `run_every`, which refreshes only the video
+fragment without tearing down the rest of the page.
 """
 from __future__ import annotations
 
-import time
+import base64
 from collections import deque
 from pathlib import Path
 
 import altair as alt
 import cv2
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -58,6 +56,8 @@ _CUSTOM_CSS = """
     background: #dc2626; color: white; padding: 14px; border-radius: 10px;
     text-align: center; font-size: 1.1rem; font-weight: 800; margin-bottom: 10px;
 }
+/* Prevent layout shifts from the video frame resizing */
+.video-frame img { max-height: 480px; object-fit: contain; }
 </style>
 """
 st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
@@ -105,6 +105,24 @@ def _stop_monitoring():
     if st.session_state.engine is not None:
         st.session_state.engine.close()
         st.session_state.engine = None
+
+
+def _frame_to_base64_img_tag(rgb_frame: np.ndarray) -> str:
+    """Encode an RGB frame to a base64 <img> tag for inline rendering.
+
+    This avoids Streamlit's MediaFileHandler cache entirely, which prevents
+    the 'Missing file *.jpg' errors that cause flickering during rapid
+    fragment reruns.
+    """
+    # Encode as JPEG (fast, small)
+    _, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR),
+                          [cv2.IMWRITE_JPEG_QUALITY, 80])
+    b64 = base64.b64encode(buf).decode("ascii")
+    return (
+        f'<div class="video-frame">'
+        f'<img src="data:image/jpeg;base64,{b64}" style="width:100%; border-radius:8px;" />'
+        f'</div>'
+    )
 
 
 # --------------------------------------------------------------------------
@@ -195,43 +213,50 @@ tab_live, tab_compare, tab_explain = st.tabs(["Live Monitoring", "Model Comparis
 # --------------------------------------------------------------------------
 # Tab 1: Live Monitoring
 # --------------------------------------------------------------------------
+
+def _metric_card(container, label, value):
+    container.markdown(
+        f'<div class="metric-card"><div class="label">{label}</div><div class="value">{value}</div></div>',
+        unsafe_allow_html=True,
+    )
+
 with tab_live:
     if st.session_state.engine is not None and st.session_state.engine.status_message:
         st.info(st.session_state.engine.status_message)
 
-    warning_placeholder = st.empty()
-    video_col, metrics_col = st.columns([2, 1])
-    frame_placeholder = video_col.empty()
-    chart_placeholder = video_col.empty()
+    # ---- Use @st.fragment so only THIS block reruns, not the whole page ----
+    # run_every=0.15 gives ~6-7 FPS display, which is smooth enough and avoids
+    # overwhelming the browser with DOM updates / media cache churn.
+    @st.fragment(run_every=0.15 if st.session_state.running else None)
+    def _live_monitor_fragment():
+        warning_placeholder = st.empty()
+        video_col, metrics_col = st.columns([2, 1])
+        frame_placeholder = video_col.empty()
+        chart_placeholder = video_col.empty()
 
-    with metrics_col:
-        status_placeholder = st.empty()
-        m1, m2 = st.columns(2)
-        prob_placeholder = m1.empty()
-        eye_placeholder = m2.empty()
-        m3, m4 = st.columns(2)
-        blink_placeholder = m3.empty()
-        fps_placeholder = m4.empty()
-        m5, m6 = st.columns(2)
-        yawn_placeholder = m5.empty()
-        mode_placeholder = m6.empty()
+        with metrics_col:
+            status_placeholder = st.empty()
+            m1, m2 = st.columns(2)
+            prob_placeholder = m1.empty()
+            eye_placeholder = m2.empty()
+            m3, m4 = st.columns(2)
+            blink_placeholder = m3.empty()
+            fps_placeholder = m4.empty()
+            m5, m6 = st.columns(2)
+            yawn_placeholder = m5.empty()
+            mode_placeholder = m6.empty()
 
-    def _metric_card(container, label, value):
-        container.markdown(
-            f'<div class="metric-card"><div class="label">{label}</div><div class="value">{value}</div></div>',
-            unsafe_allow_html=True,
-        )
+        if not st.session_state.running:
+            frame_placeholder.info("Click **Start** in the sidebar to begin live monitoring.")
+            status_placeholder.markdown('<span class="status-badge status-ALERT">IDLE</span>', unsafe_allow_html=True)
+            _metric_card(prob_placeholder, "Drowsiness Probability", "--")
+            _metric_card(eye_placeholder, "Eye State", "--")
+            _metric_card(blink_placeholder, "Blink Rate", "--")
+            _metric_card(fps_placeholder, "FPS", "--")
+            _metric_card(yawn_placeholder, "Yawns Detected", "--")
+            _metric_card(mode_placeholder, "Active Model", "--")
+            return
 
-    if not st.session_state.running:
-        frame_placeholder.info("Click **Start** in the sidebar to begin live monitoring.")
-        status_placeholder.markdown('<span class="status-badge status-ALERT">IDLE</span>', unsafe_allow_html=True)
-        _metric_card(prob_placeholder, "Drowsiness Probability", "--")
-        _metric_card(eye_placeholder, "Eye State", "--")
-        _metric_card(blink_placeholder, "Blink Rate", "--")
-        _metric_card(fps_placeholder, "FPS", "--")
-        _metric_card(yawn_placeholder, "Yawns Detected", "--")
-        _metric_card(mode_placeholder, "Active Model", "--")
-    else:
         ok, frame = st.session_state.cap.read()
         if not ok:
             st.session_state.frame_errors += 1
@@ -240,59 +265,59 @@ with tab_live:
                 _stop_monitoring()
             else:
                 st.warning("Failed to read a frame from the webcam, retrying...")
-                time.sleep(0.2)
-                st.rerun()
-        else:
-            st.session_state.frame_errors = 0
-            frame = cv2.flip(frame, 1)
-            result = st.session_state.engine.process_frame(frame, overlay_style="boxes_only")
-            state = result.state
+            return
 
-            if result.detection.success and result.detection.left_eye_crop is not None:
-                st.session_state.last_eye_crop = result.detection.left_eye_crop
-                st.session_state.last_active_mode = result.active_mode
+        st.session_state.frame_errors = 0
+        frame = cv2.flip(frame, 1)
+        result = st.session_state.engine.process_frame(frame, overlay_style="boxes_only")
+        state = result.state
 
-            rgb = cv2.cvtColor(result.frame, cv2.COLOR_BGR2RGB)
-            frame_placeholder.image(rgb, channels="RGB", use_container_width=True)
+        if result.detection.success and result.detection.left_eye_crop is not None:
+            st.session_state.last_eye_crop = result.detection.left_eye_crop
+            st.session_state.last_active_mode = result.active_mode
 
-            if state.warning_active:
-                warning_placeholder.markdown(
-                    '<div class="warning-banner">⚠ DROWSINESS DETECTED &mdash; TAKE A BREAK</div>',
-                    unsafe_allow_html=True,
-                )
-            elif state.status == "DROWSY":
-                warning_placeholder.warning("Signs of drowsiness detected - monitoring closely.")
-            else:
-                warning_placeholder.empty()
+        # Render frame as inline base64 — avoids Streamlit's MediaFileHandler
+        # cache entirely, eliminating "Missing file" errors and flicker.
+        rgb = cv2.cvtColor(result.frame, cv2.COLOR_BGR2RGB)
+        frame_placeholder.markdown(_frame_to_base64_img_tag(rgb), unsafe_allow_html=True)
 
-            status_placeholder.markdown(
-                f'<span class="status-badge status-{state.status}">{state.status.replace("_", " ")}</span>',
+        if state.warning_active:
+            warning_placeholder.markdown(
+                '<div class="warning-banner">⚠ DROWSINESS DETECTED &mdash; TAKE A BREAK</div>',
                 unsafe_allow_html=True,
             )
-            _metric_card(prob_placeholder, "Drowsiness Probability", f"{state.smoothed_probability * 100:.0f}%")
-            _metric_card(eye_placeholder, "Eye State", state.eye_state)
-            _metric_card(blink_placeholder, "Blink Rate", f"{state.blink_rate_per_min:.0f}/min")
-            _metric_card(fps_placeholder, "FPS", f"{result.fps:.0f}")
-            _metric_card(yawn_placeholder, "Yawns Detected", state.total_yawns)
-            _metric_card(mode_placeholder, "Active Model", MODEL_LABELS.get(result.active_mode, result.active_mode))
+        elif state.status == "DROWSY":
+            warning_placeholder.warning("Signs of drowsiness detected - monitoring closely.")
+        else:
+            warning_placeholder.empty()
 
-            st.session_state.history.append(state.smoothed_probability)
-            history_df = pd.DataFrame(
-                {"frame": range(len(st.session_state.history)), "probability": list(st.session_state.history)}
-            )
-            base = alt.Chart(history_df).mark_area(opacity=0.35, color="#3b82f6").encode(
-                x=alt.X("frame", title="Recent frames"),
-                y=alt.Y("probability", title="Drowsiness Probability", scale=alt.Scale(domain=[0, 1])),
-            ) + alt.Chart(history_df).mark_line(color="#3b82f6").encode(x="frame", y="probability")
+        status_placeholder.markdown(
+            f'<span class="status-badge status-{state.status}">{state.status.replace("_", " ")}</span>',
+            unsafe_allow_html=True,
+        )
+        _metric_card(prob_placeholder, "Drowsiness Probability", f"{state.smoothed_probability * 100:.0f}%")
+        _metric_card(eye_placeholder, "Eye State", state.eye_state)
+        _metric_card(blink_placeholder, "Blink Rate", f"{state.blink_rate_per_min:.0f}/min")
+        _metric_card(fps_placeholder, "FPS", f"{result.fps:.0f}")
+        _metric_card(yawn_placeholder, "Yawns Detected", state.total_yawns)
+        _metric_card(mode_placeholder, "Active Model", MODEL_LABELS.get(result.active_mode, result.active_mode))
 
-            rule_data = pd.DataFrame({"y": [drowsy_threshold, high_risk_threshold], "label": ["Drowsy", "High-risk"]})
-            rules = alt.Chart(rule_data).mark_rule(strokeDash=[4, 4]).encode(
-                y="y", color=alt.Color("label", scale=alt.Scale(domain=["Drowsy", "High-risk"], range=["#f59e0b", "#dc2626"])),
-            )
-            chart_placeholder.altair_chart((base + rules).properties(height=220), use_container_width=True)
+        st.session_state.history.append(state.smoothed_probability)
+        history_df = pd.DataFrame(
+            {"frame": range(len(st.session_state.history)), "probability": list(st.session_state.history)}
+        )
+        base = alt.Chart(history_df).mark_area(opacity=0.35, color="#3b82f6").encode(
+            x=alt.X("frame", title="Recent frames"),
+            y=alt.Y("probability", title="Drowsiness Probability", scale=alt.Scale(domain=[0, 1])),
+        ) + alt.Chart(history_df).mark_line(color="#3b82f6").encode(x="frame", y="probability")
 
-            time.sleep(0.01)
-            st.rerun()
+        rule_data = pd.DataFrame({"y": [drowsy_threshold, high_risk_threshold], "label": ["Drowsy", "High-risk"]})
+        rules = alt.Chart(rule_data).mark_rule(strokeDash=[4, 4]).encode(
+            y="y", color=alt.Color("label", scale=alt.Scale(domain=["Drowsy", "High-risk"], range=["#f59e0b", "#dc2626"])),
+        )
+        chart_placeholder.altair_chart((base + rules).properties(height=220), use_container_width=True)
+
+    _live_monitor_fragment()
 
 # --------------------------------------------------------------------------
 # Tab 2: Model Comparison

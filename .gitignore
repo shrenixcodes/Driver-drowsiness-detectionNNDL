@@ -53,3 +53,6 @@ Thumbs.db
 
 # Streamlit
 .streamlit/
+
+# Graphify local knowledge graph output
+graphify-out/

@@ -1,0 +1,8 @@
+              precision    recall  f1-score   support
+
+       ALERT       0.90      0.95      0.92        19
+      DROWSY       0.95      0.90      0.93        21
+
+    accuracy                           0.93        40
+   macro avg       0.93      0.93      0.92        40
+weighted avg       0.93      0.93      0.93        40
